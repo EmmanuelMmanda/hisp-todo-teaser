@@ -1,99 +1,96 @@
-import axios from "axios";
-import Base64 from "base-64";
-import { toast } from "react-toastify";
-// import {toast} from 'react-toastify'
+// Serve alongside DHIS2 or behind an authenticated same-origin gateway.
+// The session and permissions belong to the server, never to the bundle.
+const namespace =
+  import.meta.env.VITE_DHIS2_DATASTORE_PATH ||
+  "/dhis2/api/dataStore/tasks";
+const size = 50;
 
-// urls
-const API_BASE_URL =
-  "https://dev.hisptz.com/dhis2/api/dataStore/emmanuel_mmanda";
-const GET_ALL_TODOS_URL = `${API_BASE_URL}?fields=.`;
-const GET_TODO_BY_PAGE = (pgno) => `${API_BASE_URL}?fields=.&page=${pgno}&pageSize=4`;
-const ADD_TODO_URL = (todo) => `${API_BASE_URL}/${todo.id}`;
-const UPDATE_TODO_URL = (id) => `${API_BASE_URL}/${id}`;
-const DELETE_TODO_URL = (todo_key) => `${API_BASE_URL}/${todo_key}`;
-
-// method to encode credentials
-const ENCODE_CREDENTIALS = (username, pass) =>
-  Base64.encode(`${username}:${pass}`);
-
-// headers auth
-const AUTH_HEADERS = {
-  "Content-Type": "application/json",
-  Authorization: `Basic ${ENCODE_CREDENTIALS("admin", "district")}`,
-  Accept: "*/*",
-};
-
-// Fetching all todos
-export const fetchAllTodos = async () => {
-  try {
-    const response = await axios.get(GET_ALL_TODOS_URL, {
-      headers: AUTH_HEADERS,
-    });
-
-    return response.data;
-  } catch (error) {
-    toast.dismiss();
-    console.error("Error fetching todos", error);
-    toast.error("Error Fetching Todos", { limit: 1 });
-    throw error;
+async function request(suffix, method = "GET", task, signal) {
+  if (
+    !/^\/(?:[\w-]+\/)*api\/dataStore\/[\w.-]+$/.test(namespace) ||
+    /\/\.{1,2}$/.test(namespace)
+  ) {
+    throw new Error("Check the DHIS2 task address.");
   }
-};
-// adding a new todo passing todo-id in the url
-export const addNewTodo = async (todo) => {
-  // console.log("to be added ", todo);
+  const timeout = new AbortController();
+  const stop = () => timeout.abort();
+  signal?.addEventListener("abort", stop, { once: true });
+  const timer = setTimeout(stop, 15000);
   try {
-    const response = await axios.post(ADD_TODO_URL(todo), todo, {
-      headers: AUTH_HEADERS,
+    const response = await fetch(namespace + suffix, {
+      method,
+      signal: timeout.signal,
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      headers: task
+        ? { "Content-Type": "application/json", Accept: "application/json" }
+        : { Accept: "application/json" },
+      body: task ? JSON.stringify(task) : undefined,
     });
-    console.log(" added ", response.data);
-
-    return response.data;
-  } catch (error) {
-    toast.error("Error adding todo");
-    console.error("Error adding todo:", error);
-    throw error;
+    if (response.status === 401)
+      throw new Error("Sign in to DHIS2, then try again.");
+    if (response.status === 403)
+      throw new Error("Your DHIS2 account cannot perform this action.");
+    if (response.status === 409)
+      throw new Error(
+        "The task changed. Refresh the list before trying again.",
+      );
+    if (!response.ok || response.status === 202)
+      throw new Error("DHIS2 did not confirm this request.");
+    if (method !== "GET" && response.status === 204) return;
+    const body = await response.text();
+    if (!body && method === "DELETE") return;
+    if (!response.headers.get("content-type")?.includes("application/json"))
+      throw new Error("Check your DHIS2 connection.");
+    const data = JSON.parse(body);
+    if (method !== "GET" && data?.status !== "OK")
+      throw new Error("DHIS2 did not confirm this change.");
+    return data;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
   }
-};
+}
 
-// Update a todo
-export const updateATodo = async (id, todo) => {
-  try {
-    console.log(todo);
-    const response = await axios.put(UPDATE_TODO_URL(id), todo, {
-      headers: AUTH_HEADERS,
-    });
-    return response.data;
-  } catch (error) {
-    console.error("Error updating todo:", error);
-    throw error;
+export async function fetchAllTodos(signal) {
+  const items = new Map();
+  for (let page = 1; ; page++) {
+    const { entries, pager } = await request(
+      `?fields=.&page=${page}&pageSize=${size}`,
+      "GET",
+      undefined,
+      signal,
+    );
+    if (!Array.isArray(entries))
+      throw new Error("DHIS2 returned an invalid task list.");
+    for (const entry of entries) {
+      if (
+        typeof entry?.key !== "string" ||
+        !entry.key ||
+        /^\.{1,2}$/.test(entry.key) ||
+        typeof entry.value?.title !== "string" ||
+        items.has(entry.key)
+      ) {
+        throw new Error("Check the task data in DHIS2 and refresh.");
+      }
+      items.set(entry.key, entry);
+    }
+    if (
+      !entries.length ||
+      (pager?.pageCount
+        ? page >= pager.pageCount
+        : entries.length < (pager?.pageSize || size))
+    )
+      break;
+    if (signal.aborted) throw new Error("Cancelled");
   }
-};
+  return [...items.values()];
+}
 
-// Delete a todo
-export const deleteATodo = async (id) => {
-  try {
-    const res = await axios.delete(DELETE_TODO_URL(id), {
-      headers: AUTH_HEADERS,
-    });
-    return res;
-  } catch (error) {
-    console.error("Error deleting todo:", error);
-    throw error;
-  }
-};
-
-export const fetchTodosByPage = async (page) => {
-  try {
-    const url = GET_TODO_BY_PAGE(page);
-    const response = await axios.get(url, {
-      headers: AUTH_HEADERS,
-    });
-    console.log(response.data);
-    return response.data;
-  } catch (error) {
-    toast.dismiss();
-    console.error("Error fetching todos", error);
-    toast.error("Error Fetching Todos", { limit: 1 });
-    throw error;
-  }
-};
+export const addNewTodo = (task) =>
+  request("/" + encodeURIComponent(task.id), "POST", task);
+export const updateATodo = (key, task) =>
+  request("/" + encodeURIComponent(key), "PUT", task);
+export const deleteATodo = (key) =>
+  request("/" + encodeURIComponent(key), "DELETE");
